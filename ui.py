@@ -6,6 +6,8 @@ from tkinter.scrolledtext import ScrolledText
 from ws_client import WebSocketManager
 from http_client import HttpClient
 from utilities import AppLogger, DEFAULT_COMMANDS
+from handshake_manager import HandshakeManager
+from config import HandshakeConfig
 
 
 class AppUI:
@@ -18,16 +20,31 @@ class AppUI:
         self.selected_option = tk.IntVar(value=0)
         self.ws_url_var = tk.StringVar(value="ws://localhost:8765/ws")
         self.http_url_var = tk.StringVar(value="http://localhost:8765")
+        
+        # Handshake configuration variables
+        self.client_id_var = tk.StringVar(value="iot-client-001")
+        self.token_var = tk.StringVar(value="")
+        self.auto_handshake_var = tk.BooleanVar(value=True)
 
         self.request_text = None
         self.log_text = None
 
         self.logger = AppLogger(self._append_log)
         self.http_client = HttpClient(self.logger)
+        
+        # Initialize handshake configuration and manager
+        handshake_config = HandshakeConfig()
+        self.handshake_manager = HandshakeManager(
+            logger=self.logger,
+            config=handshake_config,
+            on_handshake_complete=self._on_handshake_complete,
+        )
+        
         self.ws_manager = WebSocketManager(
             logger=self.logger,
             on_message=self._handle_ws_message,
             on_status_change=self._handle_ws_status_change,
+            on_open=self._on_websocket_open,
         )
         self.ws_connected = False
 
@@ -44,7 +61,7 @@ class AppUI:
 
     def _build_ui(self) -> None:
         self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(5, weight=1)
+        self.root.rowconfigure(6, weight=1)
 
         title = ttk.Label(
             self.root,
@@ -55,6 +72,7 @@ class AppUI:
 
         self._build_default_commands_section()
         self._build_server_config_section()
+        self._build_handshake_config_section()
         self._build_request_section()
         self._build_action_buttons()
         self._build_log_section()
@@ -86,9 +104,32 @@ class AppUI:
         ttk.Label(frame, text="HTTP Base URL:").grid(row=1, column=0, sticky="w", padx=8, pady=6)
         ttk.Entry(frame, textvariable=self.http_url_var).grid(row=1, column=1, sticky="ew", padx=8, pady=6)
 
+    def _build_handshake_config_section(self) -> None:
+        frame = ttk.LabelFrame(self.root, text="Handshake Configuration")
+        frame.grid(row=3, column=0, sticky="ew", padx=12, pady=6)
+        frame.columnconfigure(1, weight=1)
+
+        ttk.Label(frame, text="Client ID:").grid(row=0, column=0, sticky="w", padx=8, pady=6)
+        ttk.Entry(frame, textvariable=self.client_id_var).grid(row=0, column=1, sticky="ew", padx=8, pady=6)
+
+        ttk.Label(frame, text="Authentication Token:").grid(row=1, column=0, sticky="w", padx=8, pady=6)
+        ttk.Entry(frame, textvariable=self.token_var, show="*").grid(row=1, column=1, sticky="ew", padx=8, pady=6)
+
+        ttk.Checkbutton(
+            frame,
+            text="Auto-send handshake on connect",
+            variable=self.auto_handshake_var,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=6)
+
+        ttk.Button(
+            frame,
+            text="Send Handshake Now",
+            command=self._send_handshake_manual,
+        ).grid(row=3, column=0, columnspan=2, sticky="ew", padx=8, pady=6)
+
     def _build_request_section(self) -> None:
         frame = ttk.LabelFrame(self.root, text="Command / Request")
-        frame.grid(row=3, column=0, sticky="nsew", padx=12, pady=6)
+        frame.grid(row=4, column=0, sticky="nsew", padx=12, pady=6)
         frame.columnconfigure(1, weight=1)
         frame.rowconfigure(0, weight=1)
 
@@ -103,7 +144,7 @@ class AppUI:
 
     def _build_action_buttons(self) -> None:
         frame = ttk.Frame(self.root)
-        frame.grid(row=4, column=0, sticky="ew", padx=12, pady=6)
+        frame.grid(row=5, column=0, sticky="ew", padx=12, pady=6)
         for idx in range(4):
             frame.columnconfigure(idx, weight=1)
 
@@ -114,7 +155,7 @@ class AppUI:
 
     def _build_log_section(self) -> None:
         frame = ttk.LabelFrame(self.root, text="Logs")
-        frame.grid(row=5, column=0, sticky="nsew", padx=12, pady=(6, 12))
+        frame.grid(row=6, column=0, sticky="nsew", padx=12, pady=(6, 12))
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
 
@@ -158,10 +199,47 @@ class AppUI:
             return None
 
     def _handle_ws_message(self, message: str) -> None:
+        # Check if this is a handshake response
+        is_handshake_response = self.handshake_manager.handle_server_response(message)
+        if is_handshake_response:
+            return  # Handshake manager handled it
+        
+        # Regular message
         self.logger.log(f"WebSocket received: {message}")
 
     def _handle_ws_status_change(self, connected: bool) -> None:
         self.ws_connected = connected
+        if not connected:
+            # Reset handshake state when disconnected
+            self.handshake_manager.reset()
+
+    def _on_websocket_open(self) -> None:
+        """Called when WebSocket connection is established."""
+        self.logger.log("WebSocket open event triggered.")
+        
+        # Auto-send handshake if enabled
+        if self.auto_handshake_var.get():
+            self.logger.log("Auto-sending handshake...")
+            self._send_handshake_manual()
+
+    def _on_handshake_complete(self, response: dict) -> None:
+        """Called when handshake completes successfully."""
+        self.logger.log(f"Handshake complete callback: {json.dumps(response, indent=2)}")
+
+    def _send_handshake_manual(self) -> None:
+        """Send handshake message manually."""
+        if not self.ws_connected:
+            self.logger.log("Cannot send handshake: WebSocket is not connected.")
+            return
+
+        # Update config from UI
+        self.handshake_manager.update_config(
+            client_id=self.client_id_var.get().strip(),
+            token=self.token_var.get().strip(),
+        )
+
+        # Send handshake
+        self.handshake_manager.send_handshake(self.ws_manager.send_json)
 
     def connect(self) -> None:
         self.ws_manager.connect(self.ws_url_var.get().strip())
